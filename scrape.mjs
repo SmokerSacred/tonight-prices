@@ -1,10 +1,11 @@
 import { chromium } from 'playwright';
 import { readFile, writeFile } from 'node:fs/promises';
-import { norm, searchTerm, price, isGame, merge, sane, isoDate } from './lib.mjs';
+import { norm, searchTerm, price, isGame, merge, sane, isoDate, growCatalog } from './lib.mjs';
 
 const STORE = 'https://store.playstation.com';
 const MAX_PAGES = Number(process.env.MAX_PAGES ?? 12);
-const MAX_LOOKUPS = Number(process.env.MAX_LOOKUPS ?? 600);
+const MAX_LOOKUPS = Number(process.env.MAX_LOOKUPS ?? 300);
+const MAX_CHECKS = Number(process.env.MAX_CHECKS ?? 90);
 const DAY = 864e5;
 const load = (f, d) => readFile(f, 'utf8').then(JSON.parse, (e) => { if (e.code === 'ENOENT') return d; throw e; });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -49,7 +50,7 @@ async function tiles(url) {
         };
       }).filter(Boolean), TILE);
     } catch (e) {
-      if (++misses >= 4) throw new Error('Sony stopped answering. Keeping the old file.', { cause: e });
+      if (++misses >= 6) throw new Error('Sony stopped answering. Keeping the old file.', { cause: e });
       return [];
     }
 }
@@ -66,13 +67,25 @@ const add = (r, t) => {
   games.set(k, g);
 };
 
-const watch = await load('watch.json', []);
-const watchKeys = new Set(watch.map(norm));
+// Loved games worth looking out for: grows weekly from the most owned games on Steam. A different part is checked each day.
+let catalog = await load('catalog.json', { at: 0, games: {} });
+if (Date.now() - catalog.at > 7 * DAY) {
+  const popular = [];
+  for (let n = 0; n < 3; n++) {
+    if (n) await sleep(61000); // their limit is one of these a minute
+    popular.push(...Object.values((await getJson(`https://steamspy.com/api.php?request=all&page=${n}`)) ?? {}));
+  }
+  catalog = growCatalog(catalog, await load('seeds.json', []), popular);
+  if (popular.length) catalog.at = Date.now();
+}
+const known = new Map((prev?.games ?? []).map((g) => [g.k, g]));
+const checks = Object.entries(catalog.games)
+  .filter(([, c]) => !(c.missing && Date.parse(today) - Date.parse(c.checked) < 60 * DAY)) // not on PlayStation: ask again in two months
+  .sort(([, a], [, b]) => (a.checked ?? '').localeCompare(b.checked ?? '')).slice(0, MAX_CHECKS);
+
 for (const r of ['us', 'in']) {
-  for (const name of watch) {
-    const k = norm(name);
-    (await tiles(`${STORE}/en-${r}/search/${encodeURIComponent(name.replace(/[:.]/g, ''))}`)).filter((t) => norm(t.name) === k).forEach((t) => add(r, t));
-    if (!games.get(k)?.[r]) console.log(r, 'watch game not found:', name);
+  for (const [k, c] of checks) {
+    (await tiles(`${STORE}/en-${r}/search/${encodeURIComponent(searchTerm(c.name))}`)).filter((t) => norm(t.name) === k).forEach((t) => add(r, t));
   }
   // shortcut: only the first pages of the main sale list, raise MAX_PAGES if good deals go missing.
   await visit(`${STORE}/en-${r}/pages/deals`);
@@ -86,13 +99,19 @@ for (const r of ['us', 'in']) {
   }
   console.log(r, 'sale pages read', n - 1, 'games so far', games.size);
 }
-if (!sane([...games.values()], watchKeys)) { console.error('Too few games found. Keeping the old file.'); process.exit(1); }
+if (!sane([...games.values()])) { console.error('Too few games found. Keeping the old file.'); process.exit(1); }
+for (const [k, c] of checks) { c.checked = today; c.missing = games.has(k) || known.has(k) ? undefined : true; }
+await writeFile('catalog.json', JSON.stringify(catalog));
+console.log('catalog', Object.keys(catalog.games).length, 'checked today', checks.length, 'not on PlayStation', checks.filter(([, c]) => c.missing).length);
+
+let dates = 40;
 
 for (const g of games.values()) {
-  if (!watchKeys.has(g.k)) continue;
+  if (!catalog.games[g.k]) continue;
   for (const r of ['us', 'in']) {
-    const before = prev?.games.find((x) => x.k === g.k)?.[r];
+    const before = known.get(g.k)?.[r];
     if (!g[r] || g[r].now >= g[r].was || (before?.now === g[r].now && before.ends >= today)) continue; // no sale, or end date already known
+    if (dates-- <= 0) break;
     try {
       await visit(g[r].url);
       await page.waitForFunction(() => /Offer ends/.test(document.body.innerText), null, { timeout: 10000 });
@@ -109,12 +128,12 @@ const all = new Map(merged.games.map((g) => [g.k, g]));
 const usd = (k) => all.get(k).us ?? { now: all.get(k).in.now / 90, was: all.get(k).in.was / 90 };
 const names = new Map(merged.games.map((g) => [g.k, g.name]));
 const todo = [...names.keys()].filter((k) => !facts[k] || Date.now() - facts[k].at > (facts[k].n ? 90 : 30) * DAY)
-  .filter((k) => watchKeys.has(k) || usd(k).now <= 30)
+  .filter((k) => catalog.games[k] || usd(k).now <= 30)
   // Bigger games first: full price is a fair stand-in until every deal has been looked up.
-  .sort((a, b) => watchKeys.has(b) - watchKeys.has(a) || usd(b).was - usd(a).was).slice(0, MAX_LOOKUPS);
+  .sort((a, b) => !!catalog.games[b] - !!catalog.games[a] || usd(b).was - usd(a).was).slice(0, MAX_LOOKUPS);
 for (const k of todo) {
-  let hit = [], failed = false;
-  for (const term of new Set([searchTerm(names.get(k)), k])) {
+  let hit = catalog.games[k]?.id ? [{ id: catalog.games[k].id }] : [], failed = false;
+  if (!hit.length) for (const term of new Set([searchTerm(names.get(k)), k])) {
     const s = await getJson(`https://store.steampowered.com/api/storesearch/?cc=us&l=en&term=${encodeURIComponent(term)}`);
     await sleep(1500);
     failed ||= !s;
@@ -132,6 +151,15 @@ for (const k of todo) {
   facts[k] = { ...(best ?? {}), at: Date.now() };
 }
 console.log('looked up', todo.length, 'known', Object.values(facts).filter((f) => f.n).length);
+
+// What each loved game is about, in the publisher's words unless there is a better line in blurbs.json.
+const blurbs = Object.fromEntries(Object.entries(await load('blurbs.json', {})).map(([n, b]) => [norm(n), b]));
+const undescribed = [...all.keys()].filter((k) => !blurbs[k] && facts[k]?.n >= 8000 && facts[k].pos >= 80 && facts[k].about === undefined).slice(0, 200);
+for (const k of undescribed) {
+  const d = await getJson(`https://store.steampowered.com/api/appdetails?appids=${facts[k].id}&l=en&filters=basic`);
+  await sleep(1600);
+  if (d) facts[k].about = d[facts[k].id]?.data?.short_description?.replace(/<[^>]*>/g, '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'") ?? '';
+}
 await writeFile('facts.json', JSON.stringify(facts));
 
 const rates = (await getJson('https://open.er-api.com/v6/latest/USD'))?.rates;
@@ -139,8 +167,9 @@ const next = merged;
 next.updated = new Date().toISOString();
 next.inr = rates?.INR ?? prev?.inr ?? 93;
 for (const g of next.games) {
-  if (watchKeys.has(g.k)) g.watch = true;
-  if (facts[g.k]?.n) g.f = { ...facts[g.k], at: undefined };
+  delete g.f;
+  if (facts[g.k]?.n) g.f = { ...facts[g.k], at: undefined, about: undefined };
+  g.about = blurbs[g.k] ?? (facts[g.k]?.about || undefined);
 }
 await writeFile('data.json', JSON.stringify(next));
-console.log('games', next.games.length, 'watch', next.games.filter((g) => g.watch).length);
+console.log('games', next.games.length, 'described', next.games.filter((g) => g.about).length);

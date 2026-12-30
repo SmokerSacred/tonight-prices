@@ -28,10 +28,10 @@ const REGIONS = ['us', 'in'];
 
 /**
  * Add what earlier runs knew: lowest price ever, sale end dates, and prices this run did not get to.
- * A price not read again is kept for 3 days at most, and never past the end of its sale.
+ * A sale price not read again is kept for 3 days and never past its end. Full prices rarely move, so those last 21 days.
  */
 export const merge = (prev, next, today) => {
-  const oldest = new Date(Date.parse(today) - 3 * 864e5).toISOString().slice(0, 10);
+  const daysAgo = (n) => new Date(Date.parse(today) - n * 864e5).toISOString().slice(0, 10);
   const games = new Map(next.games.map((g) => [g.k, g]));
   for (const old of prev?.games ?? []) for (const r of REGIONS) {
     const p = old[r];
@@ -40,7 +40,7 @@ export const merge = (prev, next, today) => {
     if (g?.[r]) {
       g[r].low = Math.min(g[r].now, p.low ?? Infinity);
       if (g[r].now === p.now && p.ends >= today) g[r].ends ??= p.ends;
-    } else if (p.seen >= oldest && !(p.ends < today)) {
+    } else if (p.seen >= (p.now < p.was ? daysAgo(3) : daysAgo(21)) && !(p.ends < today)) {
       if (g) g[r] = p; else games.set(old.k, { k: old.k, name: old.name, img: old.img, [r]: p });
     }
   }
@@ -48,8 +48,22 @@ export const merge = (prev, next, today) => {
   return { ...next, games: [...games.values()] };
 };
 
-/** False when a run found under half of the watch list in a region: Sony stopped answering or changed the page. */
-export const sane = (games, watchKeys) => REGIONS.every((r) => games.filter((g) => g[r] && watchKeys.has(g.k)).length >= watchKeys.size / 2);
+/** False when a region came back nearly empty: Sony stopped answering or changed the page. */
+export const sane = (games) => REGIONS.every((r) => games.filter((g) => g[r]).length >= 60);
+
+/** Add loved, paid games to the list worth looking out for. [popular] is SteamSpy's list. */
+export const growCatalog = (old, seeds, popular) => {
+  const games = { ...old.games };
+  for (const name of seeds) games[norm(name)] ??= { name };
+  for (const p of popular) {
+    const n = p.positive + p.negative;
+    if (n < 20000 || p.positive / n < 0.86 || !Number(p.initialprice)) continue;
+    const k = norm(p.name);
+    games[k] ??= { name: p.name };
+    games[k].id ??= p.appid;
+  }
+  return { ...old, games };
+};
 
 /** 'Offer ends' text is month first in the US store and day first in the India store. Gives YYYY-MM-DD. */
 export const isoDate = (region, s) => {
