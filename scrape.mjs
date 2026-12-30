@@ -1,9 +1,9 @@
 import { chromium } from 'playwright';
 import { readFile, writeFile } from 'node:fs/promises';
-import { norm, searchTerm, price, isGame, mergeLows, sane, isoDate } from './lib.mjs';
+import { norm, searchTerm, price, isGame, merge, sane, isoDate } from './lib.mjs';
 
 const STORE = 'https://store.playstation.com';
-const MAX_PAGES = Number(process.env.MAX_PAGES ?? 40);
+const MAX_PAGES = Number(process.env.MAX_PAGES ?? 12);
 const MAX_LOOKUPS = Number(process.env.MAX_LOOKUPS ?? 600);
 const DAY = 864e5;
 const load = (f, d) => readFile(f, 'utf8').then(JSON.parse, (e) => { if (e.code === 'ENOENT') return d; throw e; });
@@ -25,21 +25,18 @@ await context.route('**/*', (r) => {
   if (t === 'image') return r.fulfill({ contentType: 'image/gif', body: BLANK });
   return t === 'font' || t === 'media' ? r.abort() : r.continue();
 });
-const pages = await Promise.all(Array.from({ length: 4 }, () => context.newPage()));
-const page = pages[0];
-/** Run jobs four at a time, one browser tab each. */
-const pool = async (jobs, fn) => {
-  const queue = [...jobs];
-  await Promise.all(pages.map(async (p) => { while (queue.length) await fn(p, queue.shift()); }));
-};
+const page = await context.newPage();
+// One page at a time with a pause: Sony stops answering visitors that hurry.
+const visit = async (url) => { await sleep(4000); await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 }); };
 
 const TILE = 'a[data-telemetry-meta]';
-async function tiles(page, url) {
-  for (let i = 0; i < 2; i++) {
+let misses = 0;
+async function tiles(url) {
     try {
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await visit(url);
       await page.waitForSelector(TILE, { timeout: 15000 });
       await page.waitForTimeout(700);
+      misses = 0;
       return await page.evaluate((sel) => [...document.querySelectorAll(sel)].map((a) => {
         let m; try { m = JSON.parse(a.dataset.telemetryMeta); } catch { return null; }
         if (!m?.name || !m.price) return null;
@@ -51,58 +48,66 @@ async function tiles(page, url) {
           url: a.href, img: img?.split('?')[0],
         };
       }).filter(Boolean), TILE);
-    } catch (e) { if (i) return []; }
-  }
+    } catch (e) {
+      if (++misses >= 4) throw new Error('Sony stopped answering. Keeping the old file.', { cause: e });
+      return [];
+    }
 }
 
+const today = new Date().toISOString().slice(0, 10);
+const prev = await load('data.json', null);
 const games = new Map();
 const add = (r, t) => {
   if (!isGame(t)) return;
   const k = norm(t.name), now = price(t.discount || t.base), was = price(t.base) ?? now;
   const g = games.get(k) ?? { k, name: t.name.replace(/[™®©]/g, '').replace(/\s+/g, ' ').trim() };
   g.img ??= t.img;
-  if (!g[r] || now < g[r].now) g[r] = { now, was, url: t.url, ed: t.name, ps4: t.labels.includes('PS5') ? undefined : true };
+  if (!g[r] || now < g[r].now) g[r] = { now, was, url: t.url, ed: t.name, seen: today, ps4: t.labels.includes('PS5') ? undefined : true };
   games.set(k, g);
 };
 
 const watch = await load('watch.json', []);
-for (const r of ['us', 'in']) {
-  await page.goto(`${STORE}/en-${r}/pages/deals`, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await page.waitForSelector('a[href*="/category/"]', { timeout: 30000 });
-  await page.waitForTimeout(4000);
-  const cats = await page.evaluate(() => [...new Set([...document.querySelectorAll('a[href*="/category/"]')].map((a) => a.href.replace(/\/\d+$/, '')))]);
-  const seen = new Set();
-  await pool(cats, async (p, c) => { for (let n = 1; n <= MAX_PAGES; n++) {
-    const list = await tiles(p, `${c}/${n}`);
-    const fresh = list.filter((t) => !seen.has(t.url));
-    list.forEach((t) => { seen.add(t.url); add(r, t); });
-    if (list.length < 20 || !fresh.length) break;
-  } });
-  console.log(r, 'categories', cats.length, 'tiles', seen.size);
-  await pool(watch, async (p, name) => {
-    const k = norm(name);
-    (await tiles(p, `${STORE}/en-${r}/search/${encodeURIComponent(name.replace(/[:.]/g, ''))}`)).filter((t) => norm(t.name) === k).forEach((t) => add(r, t));
-    if (!games.get(k)?.[r]) console.log(r, 'watch game not found:', name);
-  });
-}
-
 const watchKeys = new Set(watch.map(norm));
-await pool([...games.values()].filter((g) => watchKeys.has(g.k)), async (page, g) => {
-  g.watch = true;
-  for (const r of ['us', 'in']) if (g[r] && g[r].now < g[r].was) {
+for (const r of ['us', 'in']) {
+  for (const name of watch) {
+    const k = norm(name);
+    (await tiles(`${STORE}/en-${r}/search/${encodeURIComponent(name.replace(/[:.]/g, ''))}`)).filter((t) => norm(t.name) === k).forEach((t) => add(r, t));
+    if (!games.get(k)?.[r]) console.log(r, 'watch game not found:', name);
+  }
+  // shortcut: only the first pages of the main sale list, raise MAX_PAGES if good deals go missing.
+  await visit(`${STORE}/en-${r}/pages/deals`);
+  await page.waitForSelector('a[href*="/category/"]', { timeout: 30000 });
+  const sale = await page.evaluate(() => document.querySelector('a[href*="/category/"]').href.replace(/\/\d+$/, ''));
+  let n = 1;
+  for (; n <= MAX_PAGES; n++) {
+    const list = await tiles(`${sale}/${n}`);
+    list.forEach((t) => add(r, t));
+    if (list.length < 20) break;
+  }
+  console.log(r, 'sale pages read', n - 1, 'games so far', games.size);
+}
+if (!sane([...games.values()], watchKeys)) { console.error('Too few games found. Keeping the old file.'); process.exit(1); }
+
+for (const g of games.values()) {
+  if (!watchKeys.has(g.k)) continue;
+  for (const r of ['us', 'in']) {
+    const before = prev?.games.find((x) => x.k === g.k)?.[r];
+    if (!g[r] || g[r].now >= g[r].was || (before?.now === g[r].now && before.ends >= today)) continue; // no sale, or end date already known
     try {
-      await page.goto(g[r].url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await visit(g[r].url);
       await page.waitForFunction(() => /Offer ends/.test(document.body.innerText), null, { timeout: 10000 });
       g[r].ends = isoDate(r, await page.evaluate(() => document.body.innerText.match(/Offer ends (\d+\/\d+\/\d{4})/)?.[1]));
     } catch { /* end date is optional */ }
   }
-});
+}
 await browser.close();
 
 // Ratings, tags and typical playtime: Steam search, then SteamSpy. Cached because both are rate limited.
 const facts = await load('facts.json', {});
-const usd = (k) => games.get(k).us ?? { now: games.get(k).in.now / 90, was: games.get(k).in.was / 90 };
-const names = new Map([...games.values()].map((g) => [g.k, g.name]));
+const merged = merge(prev, { games: [...games.values()] }, today);
+const all = new Map(merged.games.map((g) => [g.k, g]));
+const usd = (k) => all.get(k).us ?? { now: all.get(k).in.now / 90, was: all.get(k).in.was / 90 };
+const names = new Map(merged.games.map((g) => [g.k, g.name]));
 const todo = [...names.keys()].filter((k) => !facts[k] || Date.now() - facts[k].at > (facts[k].n ? 90 : 30) * DAY)
   .filter((k) => watchKeys.has(k) || usd(k).now <= 30)
   // Bigger games first: full price is a fair stand-in until every deal has been looked up.
@@ -130,12 +135,12 @@ console.log('looked up', todo.length, 'known', Object.values(facts).filter((f) =
 await writeFile('facts.json', JSON.stringify(facts));
 
 const rates = (await getJson('https://open.er-api.com/v6/latest/USD'))?.rates;
-const prev = await load('data.json', null);
-const next = mergeLows(prev, {
-  updated: new Date().toISOString(),
-  inr: rates?.INR ?? prev?.inr ?? 93,
-  games: [...games.values()].map((g) => ({ ...g, f: facts[g.k]?.n ? { ...facts[g.k], at: undefined } : undefined })),
-});
-if (!sane(prev, next)) { console.error('Far fewer games than last time. Keeping the old file.'); process.exit(1); }
+const next = merged;
+next.updated = new Date().toISOString();
+next.inr = rates?.INR ?? prev?.inr ?? 93;
+for (const g of next.games) {
+  if (watchKeys.has(g.k)) g.watch = true;
+  if (facts[g.k]?.n) g.f = { ...facts[g.k], at: undefined };
+}
 await writeFile('data.json', JSON.stringify(next));
-console.log('games', next.games.length, 'us', next.games.filter((g) => g.us).length, 'in', next.games.filter((g) => g.in).length, 'watch', next.games.filter((g) => g.watch).length);
+console.log('games', next.games.length, 'watch', next.games.filter((g) => g.watch).length);

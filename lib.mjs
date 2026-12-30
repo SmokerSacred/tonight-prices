@@ -24,20 +24,32 @@ const NOT_GAME_NAME = /season pass|expansion|\bdlc\b|\bpack\b|soundtrack|upgrade
 export const isGame = (t) =>
   !t.plus && price(t.discount || t.base) !== null && !NOT_GAME_NAME.test(t.name) && !t.labels.some((l) => NOT_GAME_LABEL.test(l));
 
-/** Carry the lowest price ever seen forward. */
-export const mergeLows = (prev, next) => {
-  const old = new Map((prev?.games ?? []).map((g) => [g.k, g]));
-  for (const g of next.games) for (const r of ['us', 'in']) {
-    if (g[r]) g[r].low = Math.min(g[r].now, old.get(g.k)?.[r]?.low ?? Infinity);
+const REGIONS = ['us', 'in'];
+
+/**
+ * Add what earlier runs knew: lowest price ever, sale end dates, and prices this run did not get to.
+ * A price not read again is kept for 3 days at most, and never past the end of its sale.
+ */
+export const merge = (prev, next, today) => {
+  const oldest = new Date(Date.parse(today) - 3 * 864e5).toISOString().slice(0, 10);
+  const games = new Map(next.games.map((g) => [g.k, g]));
+  for (const old of prev?.games ?? []) for (const r of REGIONS) {
+    const p = old[r];
+    if (!p) continue;
+    const g = games.get(old.k);
+    if (g?.[r]) {
+      g[r].low = Math.min(g[r].now, p.low ?? Infinity);
+      if (g[r].now === p.now && p.ends >= today) g[r].ends ??= p.ends;
+    } else if (p.seen >= oldest && !(p.ends < today)) {
+      if (g) g[r] = p; else games.set(old.k, { k: old.k, name: old.name, img: old.img, [r]: p });
+    }
   }
-  return next;
+  for (const g of games.values()) for (const r of REGIONS) if (g[r]) g[r].low ??= g[r].now;
+  return { ...next, games: [...games.values()] };
 };
 
-/** False when a region suddenly has under a third of its games: Sony probably changed the page. */
-export const sane = (prev, next) => ['us', 'in'].every((r) => {
-  const n = (d) => (d?.games ?? []).filter((g) => g[r]).length;
-  return n(next) >= 30 && n(next) >= n(prev) / 3;
-});
+/** False when a run found under half of the watch list in a region: Sony stopped answering or changed the page. */
+export const sane = (games, watchKeys) => REGIONS.every((r) => games.filter((g) => g[r] && watchKeys.has(g.k)).length >= watchKeys.size / 2);
 
 /** 'Offer ends' text is month first in the US store and day first in the India store. Gives YYYY-MM-DD. */
 export const isoDate = (region, s) => {
