@@ -1,1 +1,1 @@
-{ "name": "tonight-prices", "private": true, "type": "module", "scripts": { "test": "node --test test.mjs", "start": "node scrape.mjs" }, "dependencies": { "playwright": "1.66.1" } }
+{ "name": "tonight-prices", "private": true, "type": "module", "scripts": { "test": "node --test test.mjs", "start": "node scrape.mjs" } }
