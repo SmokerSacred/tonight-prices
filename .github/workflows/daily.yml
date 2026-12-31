@@ -1,13 +1,27 @@
 name: daily prices
 on:
   schedule:
-    - cron: '17 3,11,17 * * *'
+    # GitHub often skips or delays a slot, so it gets many. The first job below stops the run when prices are still fresh.
+    - cron: '23 */2 * * *'
   workflow_dispatch:
 permissions:
   contents: write
 concurrency: daily-prices
 jobs:
+  due:
+    runs-on: ubuntu-latest
+    outputs:
+      yes: ${{ steps.age.outputs.yes }}
+    steps:
+      - id: age
+        run: |
+          at=$(curl -sf "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/regions/us.json" | jq -r .updated)
+          hours=$(( ($(date +%s) - $(date -d "$at" +%s)) / 3600 ))
+          echo "Prices are $hours hours old"
+          if [ "$GITHUB_EVENT_NAME" != schedule ] || [ "$hours" -ge 7 ]; then echo yes=true >> "$GITHUB_OUTPUT"; fi
   prices:
+    needs: due
+    if: needs.due.outputs.yes == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -22,9 +36,11 @@ jobs:
       - run: |
           git add regions games.json names.json facts.json catalog.json
           git diff --cached --quiet || git commit -m "Prices for $(date -u +"%F %H:%M")"
+          git pull -q --rebase
           git push
       - run: node scrape.mjs facts
       - run: |
           git add regions games.json names.json facts.json catalog.json
           git diff --cached --quiet || git commit -m "Ratings for $(date -u +%F)"
+          git pull -q --rebase
           git push

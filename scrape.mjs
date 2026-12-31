@@ -38,8 +38,8 @@ if (!['prices', 'facts'].includes(step)) throw new Error('Say which step: prices
 const saveGames = async () => {
   const byId = new Map(Object.entries(facts).filter(([, f]) => f.id).map(([k, f]) => [f.id, k]));
   const games = [...new Set([...Object.values(prices).flatMap((r) => Object.keys(r.prices)), ...Object.keys(facts), ...Object.keys(names).filter((k) => names[k].free)])].filter((k) => names[k]).map((k) => {
-    const { at, deep: _, about, like, ...f } = facts[k] ?? {}, { name, img } = names[k];
-    return { k, name, img, about: about || undefined, f: f.n || f.psn ? { ...f, like: like?.map((id) => byId.get(id)).filter((x) => x && x !== k).slice(0, 15) } : undefined };
+    const { at, deep: _, about, like, ...f } = facts[k] ?? {}, { name, img, free } = names[k];
+    return { k, name, img, free, about: about || undefined, f: f.n || f.psn ? { ...f, like: like?.map((id) => byId.get(id)).filter((x) => x && x !== k).slice(0, 15) } : undefined };
   });
   await save('games.json', { updated: new Date().toISOString(), games });
   for (const r of Object.keys(REGIONS)) await save(`regions/${r}.json`, prices[r]);
