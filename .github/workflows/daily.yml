@@ -18,13 +18,20 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - run: npm test
-      - run: node scrape.mjs
-        env:
-          MAX_CHECKS: ${{ inputs.checks || '120' }}
-          MAX_DEEP: ${{ inputs.deep || '500' }}
       - run: |
           git config user.name "daily prices"
           git config user.email "daily-prices@users.noreply.github.com"
+      - run: node scrape.mjs prices
+        env:
+          MAX_CHECKS: ${{ inputs.checks || '120' }}
+      - run: |
+          git add regions games.json names.json facts.json catalog.json
+          git diff --cached --quiet || git commit -m "Prices for $(date -u +%F)"
+          git push
+      - run: node scrape.mjs facts
+        env:
+          MAX_DEEP: ${{ inputs.deep || '500' }}
+      - run: |
           git add regions games.json names.json facts.json catalog.json
           git diff --cached --quiet || git commit -m "Prices for $(date -u +%F)"
           git push

@@ -28,18 +28,34 @@ const sony = (r, name, variables, hash) => get(
   1500, { headers: { 'content-type': 'application/json', 'x-psn-store-locale-override': `en-${r.toUpperCase()}` } });
 
 await mkdir('regions', { recursive: true });
+const facts = await load('facts.json', {}), names = await load('names.json', {}), prices = {};
 let catalog = await load('catalog.json', { at: 0, games: {} });
+// Two steps, so fresh prices do not wait for the slow part: 'prices' first, then 'facts' about the games.
+const step = process.argv[2];
+if (!['prices', 'facts'].includes(step)) throw new Error('Say which step: prices or facts');
+const saveGames = async () => {
+  const byId = new Map(Object.entries(facts).filter(([, f]) => f.id).map(([k, f]) => [f.id, k]));
+  const games = [...new Set([...Object.values(prices).flatMap((r) => Object.keys(r.prices)), ...Object.keys(facts)])].filter((k) => names[k]).map((k) => {
+    const { at, deep: _, about, like, ...f } = facts[k] ?? {};
+    return { k, ...names[k], about: about || undefined, f: f.n || f.psn ? { ...f, like: like?.map((id) => byId.get(id)).filter((x) => x && x !== k).slice(0, 15) } : undefined };
+  });
+  await save('games.json', { updated: new Date().toISOString(), games });
+  for (const r of Object.keys(REGIONS)) await save(`regions/${r}.json`, prices[r]);
+  await save('facts.json', facts); await save('names.json', names); await save('catalog.json', catalog);
+  return games;
+};
+
+if (step === 'prices') {
 if (old(catalog.at, 7)) {
   const popular = [];
   for (let n = 0; n < 5; n++) popular.push(...Object.values((await get(`https://steamspy.com/api.php?request=all&page=${n}`, 61000)) ?? {})); // one a minute allowed
-  catalog = growCatalog(catalog, await load('seeds.json', []), popular);
   if (popular.length) catalog.at = NOW;
+  catalog = growCatalog(catalog, popular, facts, names);
 }
 const checks = Object.entries(catalog.games)
   .filter(([, c]) => !(c.missing && !old(Date.parse(c.checked), 60))) // not on PlayStation: ask again in two months
   .sort(([, a], [, b]) => (a.checked ?? '').localeCompare(b.checked ?? '')).slice(0, MAX_CHECKS);
 
-const facts = await load('facts.json', {}), names = await load('names.json', {}), prices = {};
 let fresh = 0;
 for (const r of Object.keys(REGIONS)) {
   const found = {};
@@ -73,6 +89,13 @@ for (const r of Object.keys(REGIONS)) {
   console.log(r, ok ? 'ok' : 'TOO FEW, KEEPING OLD', Object.keys(found).length, 'now', Object.keys(prices[r].prices).length);
 }
 if (!fresh) { console.error('No store answered. Keeping the old files.'); process.exit(1); }
+const rates = (await get('https://open.er-api.com/v6/latest/USD', 0))?.rates;
+for (const r of Object.keys(REGIONS)) prices[r].perDollar = rates?.[REGIONS[r]] ?? prices[r].perDollar;
+await saveGames();
+process.exit(0);
+}
+
+for (const r of Object.keys(REGIONS)) prices[r] = await load(`regions/${r}.json`, { currency: REGIONS[r], prices: {} });
 
 const steam = 'https://store.steampowered.com';
 const usd = (k) => prices.us.prices[k];
@@ -100,8 +123,8 @@ for (const k of todo) {
   facts[k] = { ...facts[k], ...best, at: NOW };
 }
 
-// For games that could be recommended: critics' score, PlayStation players' stars, a description, and what its players also play.
-const deep = [...everywhere].filter((k) => old(facts[k]?.deep, 45) && facts[k] && (facts[k].n >= 2000 && facts[k].pos >= 75 || !facts[k].n && catalog.games[k]))
+// For games that could be recommended (liked on Steam, or not on Steam but priced like a full game): critics' score, PlayStation players' stars, a description, and what its players also play.
+const deep = [...everywhere].filter((k) => old(facts[k]?.deep, 45) && facts[k] && (facts[k].n >= 2000 && facts[k].pos >= 75 || !facts[k].n && (catalog.games[k] || usd(k)?.was >= 15)))
   .sort((a, b) => !!catalog.games[b] - !!catalog.games[a] || (facts[b].n ?? 0) - (facts[a].n ?? 0)).slice(0, MAX_DEEP);
 // Some publishers open with an advert in capitals: 'BIG DLC OUT NOW!! - The real text'.
 const unescape = (s) => s.replace(/^[^a-z]{8,}?!+\s*[-–—]?\s*(?=[A-Z][a-z]|[A-Z] )/, '').replace(/<[^>]*>/g, '').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
@@ -134,16 +157,5 @@ for (const { prices: list } of Object.values(prices)) {
   for (const k of wanted) list[k].ends = readPage((await get(list[k].url, 3000, { as: 'text' })) ?? '').ends;
 }
 
-const rates = (await get('https://open.er-api.com/v6/latest/USD', 0))?.rates;
-for (const r of Object.keys(REGIONS)) {
-  prices[r].perDollar = rates?.[REGIONS[r]] ?? prices[r].perDollar;
-  await save(`regions/${r}.json`, prices[r]);
-}
-const byId = new Map(Object.entries(facts).filter(([, f]) => f.id).map(([k, f]) => [f.id, k]));
-const games = [...new Set([...everywhere, ...Object.keys(facts)])].filter((k) => names[k]).map((k) => {
-  const { at, deep: _, about, like, ...f } = facts[k] ?? {};
-  return { k, ...names[k], about: about || undefined, f: f.n || f.psn ? { ...f, like: like?.map((id) => byId.get(id)).filter((x) => x && x !== k).slice(0, 15) } : undefined };
-});
-await save('games.json', { updated: new Date().toISOString(), games });
-await save('facts.json', facts); await save('names.json', names); await save('catalog.json', catalog);
+const games = await saveGames();
 console.log('catalog', Object.keys(catalog.games).length, 'looked up', todo.length, 'deep', deep.length, 'games', games.length, 'with critics', games.filter((g) => g.f?.crit).length, 'with stars', games.filter((g) => g.f?.psn).length, 'with links', games.filter((g) => g.f?.like?.length).length);

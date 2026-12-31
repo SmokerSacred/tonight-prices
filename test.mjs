@@ -40,12 +40,13 @@ test('a store page gives stars, sale end and genre', () => {
   assert.deepEqual(readPage('"averageRating":4.43,"totalRatingsCount":38898 "endTime":null "endTime":"1799481540000" "localizedGenres":[{"value":"Action"}]'), { ps: 4.43, psn: 38898, ends: '2027-01-09', genres: ['Action'] });
   assert.deepEqual(readPage(''), { ps: undefined, psn: undefined, ends: undefined, genres: [] });
 });
-test('the catalog takes loved paid games and keeps what it knew', () => {
+test('the catalog fills itself from ratings, never from a list of names', () => {
   const p = (name, o) => ({ appid: 1, name, positive: 95000, negative: 5000, initialprice: '1999', ...o });
-  const c = growCatalog({ at: 5, games: { old: { name: 'Old', checked: '2026-12-01' } } }, ['Bloodborne'],
-    [p('Hades'), p('Free', { initialprice: '0' }), p('Hated', { negative: 90000 }), p('Tiny', { positive: 900, negative: 1 }), p('Old', { appid: 7 })]);
+  const old = { at: 5, games: { old: { name: 'Old', id: 7, checked: '2026-12-01' }, typed: { name: 'Typed In' } } };
+  const facts = { bloodborne: { ps: 4.7, psn: 90000 }, meh: { ps: 3.1, psn: 90000 }, few: { ps: 5, psn: 12 } };
+  const c = growCatalog(old, [p('Hades'), p('Free', { initialprice: '0' }), p('Hated', { negative: 90000 }), p('Tiny', { positive: 900, negative: 1 })], facts, { bloodborne: { name: 'Bloodborne' }, meh: { name: 'Meh' }, few: { name: 'Few' } });
   assert.deepEqual(Object.keys(c.games).sort(), ['bloodborne', 'hades', 'old']);
-  assert.deepEqual(c.games.old, { name: 'Old', checked: '2026-12-01', id: 7 });
+  assert.equal(c.games.old.checked, '2026-12-01');
 });
 test('search terms', () => {
   assert.equal(searchTerm('Mafia: Definitive Edition for PS5®'), 'Mafia Definitive Edition');

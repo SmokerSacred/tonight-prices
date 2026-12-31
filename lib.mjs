@@ -67,16 +67,17 @@ export const readPage = (html) => {
   };
 };
 
-/** Add loved, paid games to the list worth looking out for. [popular] is SteamSpy's list. */
-export const growCatalog = (old, seeds, popular) => {
-  const games = { ...old.games };
-  for (const name of seeds) games[norm(name)] ??= { name };
+/**
+ * Well rated paid games to keep checking prices for. [popular] is SteamSpy's list of most owned games;
+ * [facts] adds the ones PlayStation players rate highly, which is how games that are not on Steam get in. No game is named here.
+ */
+export const growCatalog = (old, popular, facts, names) => {
+  const games = Object.fromEntries(Object.entries(old.games).filter(([, g]) => g.id));
+  const add = (k, name, id) => { games[k] ??= { ...old.games[k], name }; games[k].id ??= id; };
   for (const p of popular) {
     const n = p.positive + p.negative;
-    if (n < 10000 || p.positive / n < 0.84 || !Number(p.initialprice)) continue;
-    const k = norm(p.name);
-    games[k] ??= { name: p.name };
-    games[k].id ??= p.appid;
+    if (n >= 10000 && p.positive / n >= 0.84 && Number(p.initialprice)) add(norm(p.name), p.name, p.appid);
   }
+  for (const [k, f] of Object.entries(facts)) if (f.psn >= 3000 && f.ps >= 4.3 && names[k]) add(k, names[k].name, f.id);
   return { ...old, games };
 };
