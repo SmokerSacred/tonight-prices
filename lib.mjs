@@ -25,15 +25,16 @@ export const REGIONS = { us: 'USD', in: 'INR', gb: 'GBP', ie: 'EUR', ca: 'CAD', 
 
 const NOT_GAME_NAME = /season pass|expansion|\bdlc\b|\bpack\b|soundtrack|upgrade|\bdemo\b|\bcoins?\b|\bpoints\b|\bcredits\b|avatar|friend.s pass|\btrial\b|\bunlock\b|\btheme\b|playstation plus/i;
 
-/** One item from Sony's search or sale list, as a price. Null for add-ons, free games and PS Plus prices. */
+/** One item from Sony's search or lists, as a price. Null for add-ons and PS Plus prices. A free game has no price, only a name and cover. */
 export const read = (p, region, today) => {
   if (!/^(Full Game|Game Bundle|Premium Edition)$/.test(p.localizedStoreDisplayClassification) || NOT_GAME_NAME.test(p.name)) return null;
   const was = price(p.price?.basePrice), sale = p.price?.isTiedToSubscription ? null : price(p.price?.discountedPrice);
-  if (!was || p.price.isFree) return null;
+  const free = p.price?.isFree || (p.price?.basePrice === 'Free');
+  if (!was && !free) return null;
   const now = sale ?? was;
   const art = ['MASTER', 'GAMEHUB_COVER_ART', 'EDITION_KEY_ART'].map((r) => p.media?.find((m) => m.role === r)?.url).find(Boolean);
   return { k: norm(p.name), name: p.name.replace(/[™®©]/g, '').replace(/\s+/g, ' ').trim(), img: art?.split('?')[0],
-    p: { now, was, url: `https://store.playstation.com/en-${region}/product/${p.id}`, ed: p.name, seen: today, ps4: p.platforms?.includes('PS5') ? undefined : true } };
+    p: free ? undefined : { now, was, url: `https://store.playstation.com/en-${region}/product/${p.id}`, seen: today, ps4: p.platforms?.includes('PS5') ? undefined : true } };
 };
 
 /**
@@ -46,11 +47,18 @@ export const merge = (prev, next, today) => {
   for (const [k, p] of Object.entries(prev ?? {})) {
     if (out[k]) {
       out[k].low = Math.min(out[k].now, p.low ?? Infinity);
+      out[k].h = history(p.h ?? [[p.seen, p.now]], out[k].now, today);
       if (out[k].now === p.now && p.ends >= today) out[k].ends ??= p.ends;
     } else if (p.seen >= (p.now < p.was ? daysAgo(3) : daysAgo(21)) && !(p.ends < today)) out[k] = p;
   }
-  for (const p of Object.values(out)) p.low ??= p.now;
+  for (const p of Object.values(out)) { p.low ??= p.now; p.h ??= [[p.seen, p.now]]; }
   return out;
+};
+
+/** The days a price changed, oldest first, as [day, price]. A second look on the same day replaces the first. At most 60 are kept. */
+export const history = (h, now, today) => {
+  const past = h.filter(([d]) => d < today);
+  return (past.at(-1)?.[1] === now ? past : [...past, [today, now]]).slice(-60);
 };
 
 /** False when a region came back nearly empty: Sony stopped answering or changed the store. */

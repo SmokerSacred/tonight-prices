@@ -18,11 +18,11 @@ test('prices in every store', () => {
   for (const [t, n] of [['$48.99', 48.99], ['Rs\u00a04,199', 4199], ['£69.99', 69.99], ['R\u00a01,299.95', 1299.95], ['3.999,00\u00a0TL', 3999], ['261.76\u00a0AED', 261.76], ['Rs 799', 799]]) assert.equal(price(t), n);
   for (const x of ['Included', 'Free', 'Unavailable', '', undefined]) assert.equal(price(x), null);
 });
-test('add-ons, free games and PS Plus prices are not deals', () => {
+test('add-ons and PS Plus prices are not deals, free games have no price', () => {
   const t = (o, p) => read({ id: 'A', name: 'X', localizedStoreDisplayClassification: 'Full Game', platforms: ['PS5'], price: { basePrice: '$10.00', discountedPrice: '$5.00', ...p }, ...o }, 'us', '2026-12-31');
   assert.equal(t().p.now, 5); assert.equal(t().p.was, 10); assert.equal(t().p.ps4, undefined); assert.equal(t({ platforms: ['PS4'] }).p.ps4, true);
   assert.equal(t({}, { isTiedToSubscription: true, discountedPrice: 'Included' }).p.now, 10);
-  assert.equal(t({ localizedStoreDisplayClassification: 'Season Pass' }), null); assert.equal(t({ name: 'X Expansion Pass' }), null); assert.equal(t({}, { basePrice: 'Free', isFree: true }), null);
+  assert.equal(t({ localizedStoreDisplayClassification: 'Season Pass' }), null); assert.equal(t({ name: 'X Expansion Pass' }), null); assert.equal(t({}, { basePrice: 'Free', isFree: true }).p, undefined);
 });
 test('earlier runs fill the gaps, but old and ended prices go', () => {
   const p = (now, o) => ({ now, was: 50, seen: '2026-12-29', ...o });
@@ -31,6 +31,15 @@ test('earlier runs fill the gaps, but old and ended prices go', () => {
   assert.deepEqual(Object.keys(d).sort(), ['a', 'b', 'c', 'full']);
   assert.equal(d.a.low, 4); assert.equal(d.a.ends, '2027-01-09'); assert.equal(d.c.low, 3);
   assert.deepEqual(merge(null, { x: p(9) }, '2026-12-31').x.low, 9);
+});
+test('price history keeps the days a price changed', () => {
+  const p = (now, seen) => ({ now, was: 50, seen });
+  const day = (prev, now, d) => merge(prev, { a: p(now, d) }, d);
+  let d = day(null, 50, '2026-12-28');
+  d = day(d, 50, '2026-12-29'); assert.deepEqual(d.a.h, [['2026-12-28', 50]]);
+  d = day(d, 20, '2026-12-30'); d = day(d, 25, '2026-12-30'); assert.deepEqual(d.a.h, [['2026-12-28', 50], ['2026-12-30', 25]]);
+  d = day(d, 50, '2026-12-30'); assert.deepEqual(d.a.h, [['2026-12-28', 50]]);
+  assert.deepEqual(merge({ a: p(9, '2026-12-01') }, { a: p(5, '2026-12-31') }, '2026-12-31').a.h, [['2026-12-01', 9], ['2026-12-31', 5]]);
 });
 test('a nearly empty run is rejected', () => {
   const mk = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => [i, {}]));
